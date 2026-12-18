@@ -578,7 +578,7 @@ function viewChallenge(id) {
   }
   const canCancel = mine && ['waiting', 'live'].includes(ph) && !(c.kind === 'quick' && ph === 'live');
   return `<section class="band"><button class="back" data-act="tab" data-id="challenges">‹ Вызовы</button><h1 class="sm" style="margin-top:10px">${c.kind === 'quick' ? '⚡' : '📅'} ${esc(chTitle(c))}</h1><div class="kick">${mine ? 'Ваш вызов' : `Вызов от ${esc(P(c.creator).name)}`}</div></section>
-  <div class="wrap">${body}<h2>Таблица</h2>${board(c)}
+  <div class="wrap">${body}<h2>Таблица</h2><div id="board">${board(c)}</div>
     ${canCancel ? `<button class="btn danger wide" style="margin-top:20px" data-act="cancelCh" data-id="${c.id}">Отменить вызов</button>` : ''}</div>`;
 }
 
@@ -862,7 +862,10 @@ async function poll() {
     await loadChallenges();
     if (S.route[0] === 'friends') await loadFeed();
     const after = JSON.stringify(S.challenges.map(c => [c.id, c.starts_at, c.cancelled, c.challenge_members.map(m => [m.user_id, m.status, +m.score])]));
-    if (before !== after || S.route[0] === 'friends') { render(); tickTimers(); }
+    // Во время быстрого вызова обновляется только таблица, чтобы не терялись нажатия на +1.
+    const b = $('#board'), c = onQuick && S.challenges.find(x => x.id === S.route[1]);
+    if (c && b && phase(c) === 'live' && lastPhase[c.id] === 'live' && myMember(c)?.status === 'joined') { b.innerHTML = board(c); renderNav(); }
+    else if (before !== after || S.route[0] === 'friends') { render(); tickTimers(); }
   } catch (e) { console.warn(e); }
   poll.busy = false;
 }

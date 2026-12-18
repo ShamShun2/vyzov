@@ -116,9 +116,57 @@ const RULES = {
   time: 'Побеждает тот, у кого больше общее время.',
   distance: 'Побеждает тот, кто пробежит больше километров.'
 };
+// Значение подхода для сравнения с рекордом (как на сервере).
+function entryValue(e) {
+  if (e.type === 'reps') return +e.reps || 0;
+  if (e.type === 'weight') return (+e.kg || 0) * (1 + (+e.reps || 1) / 30);
+  if (e.type === 'time') return +e.sec || 0;
+  return +e.km || 0;
+}
+// Засчитывается ли запись: без пометки и сомнений, или подтверждений больше, чем сомнений.
+function entryOk(e, votes) {
+  const vs = votes.filter(v => v.entry_id === e.id);
+  const sum = vs.reduce((s, v) => s + v.vote, 0);
+  return sum > 0 || (!e.flag && !vs.some(v => v.vote < 0));
+}
+// Очки лиги, как на сервере: подход на уровне рекорда = 10, рекорд до 15, минимум 1, в день не больше 100.
+function leagueFrom(people, entries, votes, weekStart, tzMin) {
+  const ok = entries.filter(e => !e.ch_id && ts(e.at) < weekStart + 7 * 864e5 && entryOk(e, votes)).sort((a, b) => ts(a.at) - ts(b.at) || (a.id < b.id ? -1 : 1));
+  const best = {}, daily = {};
+  for (const e of ok) {
+    const k = e.user_id + '|' + e.ex, v = entryValue(e), b = best[k];
+    if (ts(e.at) >= weekStart) {
+      const pts = b == null || b <= 0 ? 10 : Math.min(15, Math.max(1, Math.round(10 * v / b)));
+      const d = dayKey(ts(e.at) + (tzMin + new Date().getTimezoneOffset()) * 6e4);
+      const dk = e.user_id + '|' + d; (daily[dk] ||= { u: e.user_id, p: 0, n: 0 }); daily[dk].p += pts; daily[dk].n++;
+    }
+    best[k] = Math.max(b ?? -1, v);
+  }
+  return people.map(id => {
+    const ds = Object.values(daily).filter(x => x.u === id);
+    return { user_id: id, points: ds.reduce((s, x) => s + Math.min(100, x.p), 0), sets: ds.reduce((s, x) => s + x.n, 0), days: ds.length };
+  });
+}
+// Серия дней с «заморозкой»: за каждые 7 дней подряд даётся заморозка (не больше 2),
+// она сама закрывает один пропущенный день.
+function streakInfo(daySet) {
+  if (!daySet.size) return { streak: 0, freezes: 0, today: false };
+  const today = dayKey(now()), sorted = [...daySet].sort();
+  let [Y, M, D] = sorted[0].split('-').map(Number), d = new Date(Y, M - 1, D);
+  let streak = 0, run = 0, freezes = 0;
+  for (let k = dayKey(d); k <= today; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1), k = dayKey(d)) {
+    if (daySet.has(k)) { streak++; run++; if (run % 7 === 0 && freezes < 2) freezes++; }
+    else if (k === today) { /* сегодня ещё можно успеть */ }
+    else if (freezes > 0) { freezes--; }
+    else { streak = 0; run = 0; }
+  }
+  return { streak, freezes, today: daySet.has(today) };
+}
+function weekStartLocal() { const d = new Date(now()); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
+const tzMin = () => -new Date().getTimezoneOffset();
 function bests(entries) {
   const b = {};
-  for (const e of entries) if (!b[e.ex] || bestVal(e) > bestVal(b[e.ex])) b[e.ex] = e;
+  for (const e of entries) if (!entryOk(e, S.votes)) continue; else if (!b[e.ex] || bestVal(e) > bestVal(b[e.ex])) b[e.ex] = e;
   return b;
 }
 
@@ -156,6 +204,8 @@ function demoApi() {
       for (const b of BOTS) if (rand() < 0.55) mk(b.id, i, plan[Math.floor(rand() * plan.length)], b.pace);
     }
     markPrs(d.entries);
+    d.entries.push({ id: uid(), user_id: 'bot-timur', at: new Date(t0 - 5 * 36e5).toISOString(), ex: 'pullups', ex_name: 'Подтягивания', type: 'reps', reps: 60, pr: true, flag: 'jump' });
+    d.votes = [];
     // Идущий вызов на неделю и законченный быстрый вызов.
     const c1 = { id: uid(), creator: 'bot-gafar', kind: 'period', ex: 'pullups', ex_name: 'Подтягивания', type: 'reps', minutes: null, starts_at: new Date(t0 - 3 * day).toISOString(), ends_at: new Date(t0 + 4 * day).toISOString(), cancelled: false, created_at: new Date(t0 - 3 * day).toISOString() };
     const c2 = { id: uid(), creator: 'me', kind: 'quick', ex: 'pushups', ex_name: 'Отжимания', type: 'reps', minutes: 10, starts_at: new Date(t0 - 2 * day).toISOString(), ends_at: new Date(t0 - 2 * day + 6e5).toISOString(), cancelled: false, created_at: new Date(t0 - 2 * day).toISOString() };
@@ -204,7 +254,13 @@ function demoApi() {
     async serverNow() { return Date.now(); },
     async myEntries() { return db.entries.filter(e => e.user_id === 'me'); },
     async userEntries(id) { return db.entries.filter(e => e.user_id === id); },
-    async addEntry(e) { const row = { ...e, id: uid(), user_id: 'me', at: e.at || new Date().toISOString() }; db.entries.push(row); save(); return row; },
+    async addEntry(e) {
+      const row = { ...e, id: uid(), user_id: 'me', at: e.at || new Date().toISOString(), flag: null, verified: false };
+      if ((row.type === 'reps' && row.reps > (row.ch_id ? 1500 : 500)) || (row.type === 'weight' && (row.kg > 500 || row.reps > 100)) || (row.type === 'time' && row.sec > 21600) || (row.type === 'distance' && row.km > 200)) throw new Error('Слишком большое число для одного подхода');
+      if (row.ch_id) { const m = db.members.find(m => m.challenge_id === row.ch_id && m.user_id === 'me'); row.verified = !!m?.verified; }
+      else { const prev = db.entries.filter(x => x.user_id === 'me' && x.ex === row.ex && !x.ch_id); const b = Math.max(0, ...prev.map(entryValue)); if (prev.length >= 3 && b > 0 && entryValue(row) > b * 1.5 + 3) row.flag = 'jump'; }
+      db.entries.push(row); save(); return row;
+    },
     async deleteEntry(id) { db.entries = db.entries.filter(e => e.id !== id); save(); },
     async friends() { return db.friends.map(prof).filter(Boolean); },
     async profiles(ids) { return ids.map(prof).filter(Boolean); },
@@ -222,7 +278,9 @@ function demoApi() {
       const row = { ...c, id: uid(), creator: 'me', cancelled: false, created_at: new Date().toISOString() };
       db.challenges.push(row);
       db.members.push({ challenge_id: row.id, user_id: 'me', status: 'joined', score: 0 });
-      for (const id of ids) db.members.push({ challenge_id: row.id, user_id: id, status: 'invited', score: 0 });
+      const teams = ids.some(x => typeof x === 'object' && x.team);
+      if (teams) db.members[db.members.length - 1].team = 1;
+      for (const x of ids) { const id = typeof x === 'object' ? x.id : x; db.members.push({ challenge_id: row.id, user_id: id, status: 'invited', score: 0, team: teams ? x.team : null }); }
       save(); return row;
     },
     async respond(cid, status) { const m = db.members.find(m => m.challenge_id === cid && m.user_id === 'me'); if (m) m.status = status; save(); },
@@ -233,6 +291,25 @@ function demoApi() {
     async setScore(cid, score) { const m = db.members.find(m => m.challenge_id === cid && m.user_id === 'me'); if (m) { m.score = score; save(); } },
     async cancel(cid) { const c = db.challenges.find(c => c.id === cid); if (c) c.cancelled = true; save(); },
     async rename(name) { ME.name = name; const p = prof('me'); if (p) p.name = name; save(); },
+    async votes(ids) { return (db.votes || []).filter(v => ids.includes(v.entry_id)); },
+    async vote(id, v) { db.votes = (db.votes || []).filter(x => !(x.entry_id === id && x.user_id === 'me')); if (v) db.votes.push({ entry_id: id, user_id: 'me', vote: v }); save(); },
+    async league(weekStart) { const ppl = ['me', ...db.friends]; return leagueFrom(ppl, db.entries, db.votes || [], weekStart, tzMin()); },
+    async socialDays() {
+      const ppl = new Set(['me', ...db.friends]), since = Date.now() - 120 * 864e5, seen = new Set(), out = [];
+      for (const e of db.entries) if (ppl.has(e.user_id) && ts(e.at) > since && entryOk(e, db.votes || [])) { const k = e.user_id + e.ex + dayKey(e.at); if (!seen.has(k)) { seen.add(k); out.push({ user_id: e.user_id, ex: e.ex, ex_name: e.ex_name, d: dayKey(e.at) }); } }
+      return out;
+    },
+    async challengeScores(cid) {
+      tick(); const c = db.challenges.find(x => x.id === cid); if (!c) return [];
+      return db.members.filter(m => m.challenge_id === cid && m.status === 'joined').map(m => {
+        if (m.user_id !== 'me') return { user_id: m.user_id, score: m.score };
+        return { user_id: 'me', score: scoreOf(c.type, db.entries.filter(e => e.user_id === 'me' && !e.ch_id && e.ex === c.ex && ts(e.at) >= ts(c.starts_at) && ts(e.at) <= ts(c.ends_at) && entryOk(e, db.votes || []))) };
+      });
+    },
+    async setVerified(cid) { const m = db.members.find(m => m.challenge_id === cid && m.user_id === 'me'); if (m && !+m.score) { m.verified = true; save(); } },
+    async notify() {},
+    async pushKey() { return null; },
+    async savePush() {},
     async signOut() { store.del(KEY); db = seed(); save(); },
     reset() { store.del(KEY); }
   };
@@ -283,20 +360,38 @@ async function liveApi(cfg) {
     async challenges() { return ok(await sb.from('challenges').select('*, challenge_members(*)').order('created_at', { ascending: false }).limit(60)); },
     async createChallenge(c, ids) {
       const row = ok(await sb.from('challenges').insert(c).select().single());
-      ok(await sb.from('challenge_members').insert([{ challenge_id: row.id, user_id: me.id, status: 'joined', score: 0 }, ...ids.map(id => ({ challenge_id: row.id, user_id: id, status: 'invited', score: 0 }))]));
+      const teams = ids.some(x => typeof x === 'object' && x.team);
+      ok(await sb.from('challenge_members').insert([{ challenge_id: row.id, user_id: me.id, status: 'joined', score: 0, verified: false, team: teams ? 1 : null },
+        ...ids.map(x => ({ challenge_id: row.id, user_id: typeof x === 'object' ? x.id : x, status: 'invited', score: 0, verified: false, team: teams ? x.team : null }))]));
       return row;
     },
     async respond(cid, status) { ok(await sb.from('challenge_members').update({ status, updated_at: new Date().toISOString() }).eq('challenge_id', cid).eq('user_id', me.id)); },
     async start(cid) { ok(await sb.rpc('start_challenge', { cid })); },
     async setScore(cid, score) { ok(await sb.from('challenge_members').update({ score, updated_at: new Date().toISOString() }).eq('challenge_id', cid).eq('user_id', me.id)); },
     async cancel(cid) { ok(await sb.from('challenges').update({ cancelled: true }).eq('id', cid)); },
-    async rename(name) { ok(await sb.from('profiles').update({ name }).eq('id', me.id)); me.name = name; }
+    async rename(name) { ok(await sb.from('profiles').update({ name }).eq('id', me.id)); me.name = name; },
+    async votes(ids) { const out = []; for (let i = 0; i < ids.length; i += 150) out.push(...ok(await sb.from('entry_votes').select('entry_id,user_id,vote').in('entry_id', ids.slice(i, i + 150)))); return out; },
+    async vote(id, v) {
+      if (!v) ok(await sb.from('entry_votes').delete().eq('entry_id', id).eq('user_id', me.id));
+      else ok(await sb.from('entry_votes').upsert({ entry_id: id, user_id: me.id, vote: v }, { onConflict: 'entry_id,user_id' }));
+    },
+    async league(weekStart) { return ok(await sb.rpc('league', { week_start: new Date(weekStart).toISOString(), tz_min: tzMin() })); },
+    async socialDays() { return ok(await sb.rpc('social_days', { tz_min: tzMin(), since_days: 120 })); },
+    async challengeScores(cid) { return ok(await sb.rpc('challenge_scores', { cid })); },
+    async setVerified(cid) { ok(await sb.from('challenge_members').update({ verified: true }).eq('challenge_id', cid).eq('user_id', me.id)); },
+    async pushKey() { const { data, error } = await sb.functions.invoke('push', { body: { action: 'key' } }); if (error) throw error; return data.publicKey; },
+    async savePush(sub) {
+      const j = sub.toJSON();
+      await sb.from('push_subs').delete().eq('endpoint', j.endpoint);
+      ok(await sb.from('push_subs').insert({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth }));
+    },
+    async notify(kind, cid) { try { await sb.functions.invoke('push', { body: { action: 'notify', kind, challenge_id: cid } }); } catch (e) { console.warn(e); } }
   };
 }
 
 /* ---------- 4. Состояние и загрузка ---------- */
 const S = {
-  api: null, me: null, entries: [], friends: [], feed: [], challenges: [], profiles: {},
+  api: null, me: null, entries: [], friends: [], feed: [], challenges: [], profiles: {}, votes: [], league: [], days: [], scores: {},
   route: ['diary'], userCache: {}, live: {}, authTab: 'in', authErr: '', busy: false
 };
 const isDemo = () => S.api?.mode === 'demo';
@@ -309,8 +404,35 @@ async function loadAll() {
   S.friends = friends.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
   remember([S.me, ...friends]);
   await Promise.all([loadChallenges(), loadFeed()]);
+  await loadSocial();
 }
 async function loadFeed() { S.feed = await S.api.feed(S.friends.map(f => f.id)); }
+// Лига недели, дни тренировок (для серий и «Легенд») и голоса друзей.
+async function loadSocial() {
+  try {
+    const ids = [...new Set([...S.entries.slice(0, 300), ...S.feed].map(e => e.id))];
+    const [league, days, votes] = await Promise.all([S.api.league(weekStartLocal()), S.api.socialDays(), S.api.votes(ids)]);
+    S.league = league; S.days = days; S.votes = votes;
+  } catch (e) { console.warn(e); }
+}
+const votesFor = id => S.votes.filter(v => v.entry_id === id);
+function entryMark(e) {
+  const vs = votesFor(e.id), up = vs.filter(v => v.vote > 0).length, down = vs.filter(v => v.vote < 0).length;
+  if (e.verified) return ' 📷';
+  if (entryOk(e, S.votes)) return up ? ' ✓' : '';
+  return e.flag && !down ? ' ⏳' : ' ❓';
+}
+function daysOf(uid) { return new Set(S.days.filter(d => d.user_id === uid).map(d => d.d)); }
+function legends() {
+  const by = {}, since = dayKey(now() - 90 * 864e5);
+  for (const d of S.days) if (d.d >= since) { const k = d.ex; (by[k] ||= { name: d.ex_name, c: {} }); by[k].c[d.user_id] = (by[k].c[d.user_id] || 0) + 1; }
+  const out = [];
+  for (const [ex, v] of Object.entries(by)) {
+    const top = Object.entries(v.c).sort((a, b) => b[1] - a[1]);
+    if (top[0] && top[0][1] >= 3 && (!top[1] || top[1][1] < top[0][1])) out.push({ ex, name: v.name, user_id: top[0][0], days: top[0][1] });
+  }
+  return out.sort((a, b) => b.days - a.days);
+}
 async function loadChallenges() {
   S.challenges = await S.api.challenges();
   const missing = [...new Set(S.challenges.flatMap(c => [c.creator, ...c.challenge_members.map(m => m.user_id)]))].filter(id => !S.profiles[id]);
@@ -330,26 +452,24 @@ function phase(c) {
 function periodScore(c) {
   return scoreOf(c.type, S.entries.filter(e => e.ex === c.ex && ts(e.at) >= ts(c.starts_at) && ts(e.at) <= ts(c.ends_at)));
 }
-// Счёт в вызове на срок считается из своих записей и отправляется в базу.
+// Счёт в вызове на срок считает сервер из засчитанных записей дневника.
 async function syncPeriodScores() {
-  for (const c of S.challenges) {
-    if (c.kind !== 'period' || c.cancelled) continue;
-    const m = myMember(c); if (!m || m.status !== 'joined') continue;
-    if (now() > ts(c.ends_at) + 864e5) continue;
-    const s = periodScore(c);
-    if (+m.score !== s) { m.score = s; try { await S.api.setScore(c.id, s); } catch (e) { console.warn(e); } }
-  }
+  await Promise.all(S.challenges.filter(c => c.kind === 'period' && !c.cancelled && now() < ts(c.ends_at) + 3 * 864e5).map(async c => {
+    try { S.scores[c.id] = await S.api.challengeScores(c.id); } catch (e) { console.warn(e); }
+  }));
 }
 // Итог быстрого вызова сам попадает в дневник.
 async function autosaveQuick() {
   for (const c of S.challenges) {
     if (c.kind !== 'quick' || phase(c) !== 'done') continue;
     const m = myMember(c); const k = 'vyzov-saved-' + c.id;
-    const score = Math.max(+m?.score || 0, S.live[c.id]?.score || 0);
-    if (!m || m.status !== 'joined' || score <= 0 || store.get(k, false)) continue;
-    if (now() - ts(c.ends_at) > 7 * 864e5) continue;
-    store.set(k, true);
-    try { await addEntry({ ex: c.ex, ex_name: c.ex_name, type: 'reps', reps: score, at: c.ends_at }, true); } catch (e) { store.del(k); }
+    const score = +m?.score || 0; // счёт с сервера: только он и принимается в дневник
+    if (!m || m.status !== 'joined' || score <= 0 || store.get(k, false) === true) continue;
+    if (now() - ts(c.ends_at) < 10000 || now() - ts(c.ends_at) > 7 * 864e5) continue;
+    if (S.entries.some(e => e.ch_id === c.id)) { store.set(k, true); continue; }
+    const tries = store.get(k + '-try', 0); if (tries >= 3) continue;
+    try { await addEntry({ ex: c.ex, ex_name: c.ex_name, type: 'reps', reps: score, at: c.ends_at, ch_id: c.id }, true); store.set(k, true); }
+    catch (e) { store.set(k + '-try', tries + 1); console.warn(e); }
   }
 }
 async function addEntry(e, quiet) {
@@ -358,8 +478,8 @@ async function addEntry(e, quiet) {
   const isPr = prev.length > 0 && bestVal(e) > best;
   const row = await S.api.addEntry({ ...e, pr: isPr });
   S.entries.unshift(row); S.entries.sort((a, b) => ts(b.at) - ts(a.at));
-  if (!quiet) toast(isPr ? `Новый рекорд: ${fmtSet(row)}!` : 'Записано');
-  syncPeriodScores();
+  if (!quiet) toast(row.flag ? 'Записано. Это намного больше рекорда, поэтому друзья должны подтвердить' : isPr ? `Новый рекорд: ${fmtSet(row)}!` : 'Записано');
+  syncPeriodScores(); loadSocial().then(() => { if (!S.log) render(); });
   return row;
 }
 
@@ -386,8 +506,9 @@ function render() {
   if (!S.me) { main.innerHTML = viewAuth(); return; }
   const [r, id] = S.route;
   main.innerHTML = r === 'friends' ? viewFriends() : r === 'friend' ? viewFriend(id) : r === 'challenges' ? viewChallenges() : r === 'ch' ? viewChallenge(id) : r === 'me' ? viewMe() : viewDiary();
+  mountCam();
 }
-function go(...route) { route = route.filter(x => x != null); const same = route.join('/') === S.route.join('/'); S.route = route; if (!same) $('#main').scrollTop = 0; render(); tickTimers(); }
+function go(...route) { route = route.filter(x => x != null); if (S.cam && !(route[0] === 'ch' && route[1] === S.cam.cid)) stopCam(); const same = route.join('/') === S.route.join('/'); S.route = route; if (!same) $('#main').scrollTop = 0; render(); tickTimers(); }
 const demoTag = () => isDemo() ? '<span class="demo">Демо: друзья выдуманные, всё хранится на этом телефоне</span>' : '';
 
 // Вход и регистрация (только для общей базы).
@@ -408,11 +529,9 @@ function viewAuth() {
 function weekStats() {
   const wk = now() - 7 * 864e5;
   const sets = S.entries.filter(e => ts(e.at) >= wk).length;
-  const days = new Set(S.entries.map(e => dayKey(e.at)));
-  let streak = 0, d = new Date(now()); if (!days.has(dayKey(d))) d = new Date(now() - 864e5);
-  while (days.has(dayKey(d))) { streak++; d = new Date(d.getTime() - 864e5); }
-  const prs = S.entries.filter(e => e.pr && ts(e.at) >= now() - 30 * 864e5).length;
-  return { sets, streak, prs };
+  const st = streakInfo(new Set(S.entries.filter(e => entryOk(e, S.votes)).map(e => dayKey(e.at))));
+  const me = S.league.find(r => r.user_id === S.me.id);
+  return { sets, streak: st.streak, freezes: st.freezes, today: st.today, points: me ? me.points : 0 };
 }
 function groupByDay(list) {
   const out = []; let cur;
@@ -435,12 +554,13 @@ function viewDiary() {
   const st = weekStats(); const days = groupByDay(S.entries.slice(0, 400)).slice(0, 30);
   const b = bests(S.entries); const recs = Object.values(b).sort((a, c) => ts(c.at) - ts(a.at));
   return `<section class="band"><div class="kick">Привет, ${esc(S.me.name)}</div><h1>Дневник</h1>${demoTag()}
-    <div class="stats"><div><b>${st.sets}</b><span>${plural(st.sets, ['подход', 'подхода', 'подходов'])} за неделю</span></div><div><b>${st.streak}</b><span>${plural(st.streak, ['день', 'дня', 'дней'])} подряд</span></div><div><b>${st.prs}</b><span>${plural(st.prs, ['рекорд', 'рекорда', 'рекордов'])} за месяц</span></div></div>
+    <div class="stats"><div><b>🔥${st.streak}</b><span>${plural(st.streak, ['день', 'дня', 'дней'])} подряд${st.freezes ? ` · ❄${st.freezes}` : ''}</span></div><div><b>${st.points}</b><span>${plural(st.points, ['очко', 'очка', 'очков'])} в лиге недели</span></div><div><b>${st.sets}</b><span>${plural(st.sets, ['подход', 'подхода', 'подходов'])} за 7 дней</span></div></div>
+    ${st.streak && !st.today ? `<div class="demo" style="background:#5a2a10">${st.freezes ? 'Сегодня можно пропустить: сработает заморозка ❄' : 'Сегодня ещё не было тренировки, иначе серия сгорит'}</div>` : ''}
     <div class="acts"><button class="btn pri" data-act="log">＋ Записать подход</button><button class="btn ghost" data-act="newCh" data-kind="quick">⚡ Вызов на 10 минут</button></div></section>
   <div class="wrap">${challengeAlert()}${installHint()}
     ${recs.length ? `<h2>Мои рекорды</h2><div class="recs">${recs.map(e => `<button class="rec" data-act="log" data-ex="${esc(e.ex)}"><span>${esc(e.ex_name)}</span><b>${esc(fmtSet(e))}</b></button>`).join('')}</div>` : ''}
     ${days.length ? days.map(d => `<h2>${dayLabel(d.k)}<small>${d.ex.reduce((s, g) => s + g.sets.length, 0)} ${plural(d.ex.reduce((s, g) => s + g.sets.length, 0), ['подход', 'подхода', 'подходов'])}</small></h2>
-      <div class="list">${d.ex.map(g => `<button class="row" data-act="day" data-k="${d.k}" data-ex="${esc(g.ex)}"><span class="t"><b>${esc(g.name)}${g.sets.some(s => s.pr) ? ' 🏆' : ''}</b><span>${g.sets.map(s => esc(fmtSet(s))).join(' · ')}</span></span><span class="meta">${g.type === 'reps' ? raz(scoreOf('reps', g.sets)) : ''}</span></button>`).join('')}</div>`).join('')
+      <div class="list">${d.ex.map(g => `<button class="row" data-act="day" data-k="${d.k}" data-ex="${esc(g.ex)}"><span class="t"><b>${esc(g.name)}${g.sets.some(s => s.pr && entryOk(s, S.votes)) ? ' 🏆' : ''}</b><span>${g.sets.map(s => esc(fmtSet(s)) + entryMark(s)).join(' · ')}</span></span><span class="meta">${g.type === 'reps' ? raz(scoreOf('reps', g.sets)) : ''}</span></button>`).join('')}</div>`).join('')
       : `<div class="empty"><b>Пока пусто</b><p>Запишите первый подход: отжимания, подтягивания, жим или пробежку.</p><button class="btn pri" data-act="log">＋ Записать подход</button></div>`}
   </div>`;
 }
@@ -464,11 +584,32 @@ function viewFriends() {
         <div class="step"><input class="inp" name="nick" autocapitalize="off" placeholder="например, gafar" style="font:inherit;text-align:left"><button class="btn dark" style="width:auto;padding:0 18px;font-size:16px">Найти</button></div></label></form>
       <div class="hint">Ваш ник: @${esc(S.me.nick)}</div>
     </div>
+    ${leagueBlock()}
+    ${legendBlock()}
     <h2>Мои друзья<small>${S.friends.length}</small></h2>
     ${S.friends.length ? `<div class="list">${S.friends.map(f => { const l = lastOf(f.id); return `<button class="row" data-act="friend" data-id="${esc(f.id)}">${av(f)}<span class="t"><b>${esc(f.name)}</b><span>${l ? `${esc(l.ex_name)}: ${esc(fmtSet(l))}, ${ago(l.at)}` : '@' + esc(f.nick)}</span></span><span class="meta">›</span></button>`; }).join('')}</div>`
       : '<div class="empty"><b>Друзей пока нет</b><p>Отправьте ссылку выше, и друг появится здесь.</p></div>'}
-    ${S.feed.length ? `<h2>Что делают друзья</h2><div class="list">${S.feed.slice(0, 25).map(e => `<button class="row" data-act="friend" data-id="${esc(e.user_id)}">${av(P(e.user_id), 'sm')}<span class="t"><b>${esc(P(e.user_id).name)}${e.pr ? ' побил рекорд 🏆' : ''}</b><span>${esc(e.ex_name)}: ${esc(fmtSet(e))}</span></span><span class="meta">${ago(e.at)}</span></button>`).join('')}</div>` : ''}
+    ${S.feed.length ? `<h2>Что делают друзья</h2><p class="hint" style="margin-top:-4px">Видите что-то невероятное? Нажмите 🤨, и подход не пойдёт в лигу и вызовы, пока его не подтвердят.</p><div class="list">${S.feed.slice(0, 25).map(feedRow).join('')}</div>` : ''}
   </div>`;
+}
+function feedRow(e) {
+  const vs = votesFor(e.id), mine = vs.find(v => v.user_id === S.me.id)?.vote || 0;
+  const up = vs.filter(v => v.vote > 0).length, down = vs.filter(v => v.vote < 0).length, ok = entryOk(e, S.votes);
+  return `<div class="row">${av(P(e.user_id), 'sm')}<button class="t" style="border:0;background:none;text-align:left;padding:0" data-act="friend" data-id="${esc(e.user_id)}"><b>${esc(P(e.user_id).name)}${e.pr && ok ? ' побил рекорд 🏆' : ''}</b><span>${esc(e.ex_name)}: ${esc(fmtSet(e))}${e.verified ? ' 📷' : ''} · ${ago(e.at)}${!ok ? (e.flag && !down ? ' · ⏳ нужна проверка' : ' · ❓ под сомнением') : ''}</span></button>
+    <span class="votes"><button data-act="vote" data-id="${esc(e.id)}" data-v="1" aria-pressed="${mine > 0}" aria-label="Подтверждаю">👍${up ? ' ' + up : ''}</button><button data-act="vote" data-id="${esc(e.id)}" data-v="-1" aria-pressed="${mine < 0}" aria-label="Сомневаюсь">🤨${down ? ' ' + down : ''}</button></span></div>`;
+}
+function leagueBlock() {
+  if (!S.league.length) return '';
+  const rows = [...S.league].sort((a, b) => b.points - a.points);
+  const end = new Date(weekStartLocal() + 7 * 864e5 - 1);
+  return `<h2>Лига недели<small>до ${end.getDate()} ${MONTHS[end.getMonth()]}</small></h2>
+    <div class="list">${rows.map((r, i) => { const p = P(r.user_id), me = r.user_id === S.me.id, st = streakInfo(daysOf(r.user_id)); return `<div class="row ${me ? 'me' : ''}"><span class="place ${i === 0 && r.points > 0 ? 'p1' : ''}">${i + 1}</span>${av(p, 'sm')}<span class="t"><b>${esc(me ? 'Вы' : p.name)}${i === 0 && r.points > 0 ? ' 🥇' : ''}</b><span>${st.streak ? `🔥${st.streak} · ` : ''}${r.sets} ${plural(r.sets, ['подход', 'подхода', 'подходов'])}</span></span><span class="meta big">${r.points}</span></div>`; }).join('')}</div>
+    <p class="hint">Очки честные для разной силы: подход на уровне своего рекорда даёт 10 очков, новый рекорд до 15, в день не больше 100. Таблица обнуляется в понедельник.</p>`;
+}
+function legendBlock() {
+  const L = legends(); if (!L.length) return '';
+  return `<h2>Легенды<small>за 90 дней</small></h2><div class="recs">${L.slice(0, 12).map(l => `<div class="rec"><span>👑 ${esc(l.name)}</span><b>${esc(l.user_id === S.me.id ? 'Вы' : P(l.user_id).name)}</b><span>${l.days} ${plural(l.days, ['день', 'дня', 'дней'])}</span></div>`).join('')}</div>
+    <p class="hint">«Легенда» достаётся тому, кто чаще всех делал упражнение, а не самому сильному.</p>`;
 }
 function viewFriend(id) {
   const f = P(id), list = S.userCache[id];
@@ -488,7 +629,7 @@ function viewFriend(id) {
     ${common.length ? `<h2>Рекорды: вы и ${esc(f.name)}</h2><div class="card cmp"><span class="h">Упражнение</span><span class="h">Вы</span><span class="h">${esc(f.name)}</span>
       ${common.map(k => { const a = bestVal(mine[k]), b = bestVal(theirs[k]); return `<span class="n">${esc(mine[k].ex_name)}</span><span class="v ${a > b ? 'lead' : ''}">${esc(fmtSet(mine[k]))}</span><span class="v ${b > a ? 'lead' : ''}">${esc(fmtSet(theirs[k]))}</span>`; }).join('')}</div>` : ''}
     ${onlyThem.length ? `<h2>Только у ${esc(f.name)}</h2><div class="recs">${onlyThem.map(k => `<div class="rec"><span>${esc(theirs[k].ex_name)}</span><b>${esc(fmtSet(theirs[k]))}</b></div>`).join('')}</div>` : ''}
-    ${groupByDay(list.slice(0, 200)).slice(0, 10).map(d => `<h2>${dayLabel(d.k)}</h2><div class="list">${d.ex.map(g => `<div class="row"><span class="t"><b>${esc(g.name)}${g.sets.some(s => s.pr) ? ' 🏆' : ''}</b><span>${g.sets.map(s => esc(fmtSet(s))).join(' · ')}</span></span></div>`).join('')}</div>`).join('') || `<div class="empty"><b>Тренировок пока нет</b><p>Как только ${esc(f.name)} что-то запишет, оно появится здесь.</p></div>`}`}
+    ${groupByDay(list.slice(0, 200)).slice(0, 10).map(d => `<h2>${dayLabel(d.k)}</h2><div class="list">${d.ex.map(g => `<div class="row"><span class="t"><b>${esc(g.name)}${g.sets.some(s => s.pr) ? ' 🏆' : ''}</b><span>${g.sets.map(s => esc(fmtSet(s)) + (s.verified ? ' 📷' : s.flag ? ' ⏳' : '')).join(' · ')}</span></span></div>`).join('')}</div>`).join('') || `<div class="empty"><b>Тренировок пока нет</b><p>Как только ${esc(f.name)} что-то запишет, оно появится здесь.</p></div>`}`}
     ${isFriend ? `<button class="btn danger wide" style="margin-top:24px" data-act="unfriend" data-id="${esc(id)}">Удалить из друзей</button>` : `<button class="btn pri wide" style="margin-top:24px" data-act="addFriend" data-id="${esc(id)}">Добавить в друзья</button>`}
   </div>`;
 }
@@ -502,7 +643,8 @@ async function loadUser(id) {
 function ranking(c) {
   const ms = c.challenge_members.filter(m => m.status !== 'declined').map(m => {
     let score = +m.score || 0;
-    if (m.user_id === S.me.id) { if (c.kind === 'period' && m.status === 'joined') score = periodScore(c); if (c.kind === 'quick' && S.live[c.id]) score = Math.max(score, S.live[c.id].score); }
+    if (c.kind === 'period') { const r = (S.scores[c.id] || []).find(x => x.user_id === m.user_id); if (r) score = +r.score; }
+    if (m.user_id === S.me.id && c.kind === 'quick' && S.live[c.id] && phase(c) !== 'done') score = Math.max(score, S.live[c.id].score);
     return { ...m, score };
   });
   return ms.sort((a, b) => (b.status === 'joined') - (a.status === 'joined') || b.score - a.score);
@@ -517,6 +659,11 @@ function chStatus(c) {
   if (ph === 'countdown') return 'начинается';
   if (ph === 'live') return c.kind === 'quick' ? `идёт, ${mmss((ts(c.ends_at) - now()) / 1000)}` : left(ts(c.ends_at) - now());
   const r = ranking(c).filter(x => x.status === 'joined'); const w = r[0];
+  if (c.challenge_members.some(m => m.team)) {
+    const tot = t => r.filter(m => m.team === t).reduce((s, m) => s + (+m.score || 0), 0), a = tot(1), b = tot(2), my = myMember(c)?.team || 1;
+    if (a === b) return a ? 'ничья' : 'закончился';
+    return (a > b ? 1 : 2) === my ? 'ваша команда победила 🏆' : 'победила команда соперников';
+  }
   if (!w || w.score <= 0) return 'закончился';
   if (r[1] && r[1].score === w.score) return 'ничья';
   return w.user_id === S.me.id ? 'вы победили 🏆' : `победил(а) ${P(w.user_id).name}`;
@@ -541,10 +688,17 @@ function viewChallenges() {
 }
 function board(c) {
   const r = ranking(c); let place = 0, prev = null;
-  return `<div class="list">${r.map((m, i) => {
+  const teams = c.challenge_members.some(m => m.team);
+  let head = '';
+  if (teams) {
+    const tot = t => r.filter(m => m.team === t && m.status === 'joined').reduce((s, m) => s + (+m.score || 0), 0);
+    const a = tot(1), b = tot(2), myT = myMember(c)?.team;
+    head = `<div class="teams"><div><span>${myT === 2 ? 'Команда 1' : 'Ваша команда'}</span><b>${esc(fmtScore(c.type, Math.round(a * 100) / 100))}</b></div><div class="vs">vs</div><div><span>${myT === 2 ? 'Ваша команда' : 'Соперники'}</span><b>${esc(fmtScore(c.type, Math.round(b * 100) / 100))}</b></div></div>`;
+  }
+  return head + `<div class="list">${r.map((m, i) => {
     if (m.status === 'joined' && m.score !== prev) { place = i + 1; prev = m.score; }
     const p = P(m.user_id), me = m.user_id === S.me.id;
-    return `<div class="row ${me ? 'me' : ''}"><span class="place ${place === 1 && m.status === 'joined' && m.score > 0 ? 'p1' : ''}">${m.status === 'joined' ? place : ''}</span>${av(p, 'sm')}<span class="t"><b>${esc(me ? 'Вы' : p.name)}</b><span>${m.status === 'invited' ? 'ещё не принял(а)' : m.status === 'joined' ? (c.creator === m.user_id ? 'автор вызова' : 'в игре') : ''}</span></span><span class="meta big" data-score="${esc(m.user_id)}">${m.status === 'joined' ? esc(fmtScore(c.type, m.score)) : '—'}</span></div>`;
+    return `<div class="row ${me ? 'me' : ''}"><span class="place ${place === 1 && m.status === 'joined' && m.score > 0 ? 'p1' : ''}">${m.status === 'joined' ? place : ''}</span>${av(p, 'sm')}<span class="t"><b>${esc(me ? 'Вы' : p.name)}${m.verified ? ' 📷' : ''}${m.team ? `<span class="tag t${m.team}">команда ${m.team}</span>` : ''}</b><span>${m.status === 'invited' ? 'ещё не принял(а)' : m.status === 'joined' ? (c.creator === m.user_id ? 'автор вызова' : 'в игре') + (c.kind === 'quick' ? (m.verified ? ', считает камера' : ', считает сам') : '') : ''}</span></span><span class="meta big" data-score="${esc(m.user_id)}">${m.status === 'joined' ? esc(fmtScore(c.type, m.score)) : '—'}</span></div>`;
   }).join('')}</div>`;
 }
 function viewChallenge(id) {
@@ -558,22 +712,25 @@ function viewChallenge(id) {
     if (ph === 'waiting') {
       body = `<div class="card" style="margin-top:16px;text-align:center"><p style="font-size:44px;margin:0">⏳</p><p><b>${mine ? (joinedOthers ? 'Соперник готов! Жмите старт.' : 'Ждём, когда друг примет вызов') : m?.status === 'joined' ? `Ждём, когда ${esc(P(c.creator).name)} нажмёт старт` : `${esc(P(c.creator).name)} зовёт вас`}</b></p>
         <p class="mute">${c.minutes} ${plural(c.minutes, ['минута', 'минуты', 'минут'])}: кто больше сделает «${esc(c.ex_name)}». Считаете сами: жмите кнопку после каждого повтора.</p>
+        ${camOffer(c)}${S.cam?.cid === c.id ? '<div id="camslot"></div>' : ''}
         ${mine ? `<button class="btn pri wide" data-act="start" data-id="${c.id}" ${joinedOthers ? '' : 'disabled'}>Старт!</button>${!joinedOthers ? '<div class="hint">Кнопка включится, когда друг примет вызов.</div>' : ''}<button class="btn wide" style="margin-top:10px" data-act="shareCh" data-id="${c.id}">Отправить другу ссылку</button>` : ''}</div>${respond}`;
     } else if (ph === 'countdown' || ph === 'live') {
       const playing = m?.status === 'joined';
       const sc = S.live[c.id]?.score ?? +m?.score ?? 0;
       body = `<div class="timer ${ph === 'countdown' ? 'go' : ''}" data-timer="${c.id}">${ph === 'countdown' ? Math.ceil((ts(c.starts_at) - now()) / 1000) : mmss((ts(c.ends_at) - now()) / 1000)}</div>
         <div class="hint" style="text-align:center">${ph === 'countdown' ? 'Приготовьтесь!' : 'до конца'}</div>
-        ${playing ? `<div class="counter"><b data-my="${c.id}">${sc}</b><span>${esc(c.ex_name.toLowerCase())}</span></div>
+        ${playing ? `<div class="counter"><b data-my="${c.id}">${sc}</b><span>${esc(c.ex_name.toLowerCase())}${m.verified ? ' · считает камера' : ''}</span></div>
+        ${S.cam?.cid === c.id ? '<div id="camslot"></div>' : m.verified ? '<p class="hint" style="text-align:center">Камера выключена. Включите её снова, чтобы продолжить счёт.</p><button class="btn wide" data-act="cam" data-id="' + c.id + '">📷 Включить камеру</button>' : `
         <button class="tap" data-act="plus" data-id="${c.id}" data-n="1" ${ph === 'countdown' ? 'disabled' : ''}>+1</button>
-        <div class="taps"><button data-act="plus" data-id="${c.id}" data-n="-1" ${ph === 'countdown' ? 'disabled' : ''}>−1</button><button data-act="plus" data-id="${c.id}" data-n="5" ${ph === 'countdown' ? 'disabled' : ''}>+5</button><button data-act="plus" data-id="${c.id}" data-n="10" ${ph === 'countdown' ? 'disabled' : ''}>+10</button></div>` : respond}`;
+        <div class="taps"><button data-act="plus" data-id="${c.id}" data-n="-1" ${ph === 'countdown' ? 'disabled' : ''}>−1</button><button data-act="plus" data-id="${c.id}" data-n="5" ${ph === 'countdown' ? 'disabled' : ''}>+5</button><button data-act="plus" data-id="${c.id}" data-n="10" ${ph === 'countdown' ? 'disabled' : ''}>+10</button></div>
+        ${ph === 'countdown' ? camOffer(c) : ''}`}` : respond}`;
     } else if (ph === 'done') {
-      body = `<div class="note ${chStatus(c).startsWith('вы победили') ? 'ok' : ''}" style="text-align:center"><b style="font:700 22px Unbounded,sans-serif">${esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1))}</b>${m?.status === 'joined' && (+m.score > 0 || S.live[c.id]?.score > 0) ? 'Ваш результат уже в дневнике.' : ''}</div>
+      body = `<div class="note ${/вы победили|ваша команда победила/.test(chStatus(c)) ? 'ok' : ''}" style="text-align:center"><b style="font:700 22px Unbounded,sans-serif">${esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1))}</b>${m?.status === 'joined' && (+m.score > 0 || S.live[c.id]?.score > 0) ? 'Ваш результат уже в дневнике.' : ''}</div>
         <button class="btn pri wide" style="margin-top:14px" data-act="rematch" data-id="${c.id}">⚡ Реванш</button>`;
     } else body = '<p class="emptyrow">Вызов отменён.</p>';
   } else {
     const prog = Math.min(1, (now() - ts(c.starts_at)) / (ts(c.ends_at) - ts(c.starts_at)));
-    body = `<div class="card" style="margin-top:16px"><p><b>${ph === 'live' ? left(ts(c.ends_at) - now()) : ph === 'done' ? esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1)) : 'Вызов отменён'}</b></p>${ph === 'live' ? `<div class="progress"><i style="width:${(prog * 100).toFixed(1)}%"></i></div>` : ''}<p class="hint" style="margin-top:10px">${RULES[c.type]} Засчитываются подходы «${esc(c.ex_name)}» из дневника с начала вызова.</p></div>
+    body = `<div class="card" style="margin-top:16px"><p><b>${ph === 'live' ? left(ts(c.ends_at) - now()) : ph === 'done' ? esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1)) : 'Вызов отменён'}</b></p>${ph === 'live' ? `<div class="progress"><i style="width:${(prog * 100).toFixed(1)}%"></i></div>` : ''}<p class="hint" style="margin-top:10px">${RULES[c.type]} Засчитываются подходы «${esc(c.ex_name)}» из дневника с начала вызова, кроме тех, что ждут проверки или под сомнением.</p></div>
       ${respond}${ph === 'live' && m?.status === 'joined' ? `<button class="btn pri wide" style="margin-top:16px" data-act="log" data-ex="${esc(c.ex)}">＋ Записать подход</button>` : ''}`;
   }
   const canCancel = mine && ['waiting', 'live'].includes(ph) && !(c.kind === 'quick' && ph === 'live');
@@ -582,11 +739,64 @@ function viewChallenge(id) {
     ${canCancel ? `<button class="btn danger wide" style="margin-top:20px" data-act="cancelCh" data-id="${c.id}">Отменить вызов</button>` : ''}</div>`;
 }
 
+// Камера: предлагается до первого повтора, только для отжиманий и приседаний.
+const CAM_EX = ['pushups', 'squats'];
+function camOffer(c) {
+  const m = myMember(c);
+  if (!CAM_EX.includes(c.ex) || m?.status !== 'joined' || +m.score > 0 || S.cam?.cid === c.id) return '';
+  return `<button class="btn wide" style="margin:6px 0 10px" data-act="cam" data-id="${c.id}">📷 Считать камерой</button><p class="hint" style="margin-top:0">Результат с камерой отмечается 📷, ему больше доверия. Видео никуда не отправляется.</p>`;
+}
+async function startCam(cid) {
+  const c = S.challenges.find(x => x.id === cid); if (!c) return;
+  stopCam();
+  const box = document.createElement('div'); box.className = 'cam';
+  box.innerHTML = '<video playsinline muted></video><p>Загрузка…</p>';
+  S.cam = { cid, box, stop: null };
+  render(); mountCam();
+  const st = box.querySelector('p');
+  try {
+    const m = myMember(c); if (m && !m.verified && !(+m.score)) { await S.api.setVerified(cid); m.verified = true; }
+    const mod = await import('./camera.js?v=6');
+    const h = await mod.startCounter(box.querySelector('video'), c.ex, () => { if (phase(c) === 'live') bumpLive(cid, 1, true); }, t => { st.textContent = t; });
+    if (S.cam?.box === box) S.cam.stop = h.stop; else h.stop();
+  } catch (e) {
+    st.textContent = 'Камера не запустилась: ' + (e.name === 'NotAllowedError' ? 'нет разрешения на камеру' : errText(e));
+  }
+}
+function stopCam() { if (S.cam) { try { S.cam.stop?.(); } catch {} S.cam = null; } }
+function mountCam() { const slot = document.getElementById('camslot'); if (slot && S.cam) slot.replaceWith(S.cam.box); }
+function b64ToBytes(b) { const s = atob((b + '='.repeat((4 - b.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(s, ch => ch.charCodeAt(0)); }
+async function enablePush() {
+  if (isDemo()) return toast('В демо-режиме уведомлений нет');
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return toast(/iphone|ipad/i.test(navigator.userAgent) ? 'Сначала добавьте «Вызов» на экран «Домой» и откройте оттуда' : 'Этот браузер не умеет уведомления');
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') return toast('Уведомления не разрешены. Их можно включить в настройках телефона.');
+    const key = await S.api.pushKey();
+    const reg = await navigator.serviceWorker.ready;
+    const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+    await S.api.savePush(sub);
+    store.set('vyzov-push-' + S.me.id, true); toast('Уведомления включены'); render();
+  } catch (e) { toast('Не получилось включить: ' + errText(e)); }
+}
+function myLegends() {
+  const mine = legends().filter(l => l.user_id === S.me.id);
+  return mine.length ? `<h2>Ваши титулы</h2><div class="recs">${mine.map(l => `<div class="rec"><span>👑 Легенда</span><b>${esc(l.name)}</b><span>${l.days} ${plural(l.days, ['день', 'дня', 'дней'])} за 90 дней</span></div>`).join('')}</div>` : '';
+}
 function viewMe() {
   const total = S.entries.length, days = new Set(S.entries.map(e => dayKey(e.at))).size;
   return `<section class="band"><div class="bar" style="justify-content:flex-start;gap:14px">${av(S.me, 'lg')}<div><h1 class="sm">${esc(S.me.name)}</h1><div class="kick">@${esc(S.me.nick)}</div></div></div>${demoTag()}
     <div class="stats"><div><b>${total}</b><span>${plural(total, ['подход', 'подхода', 'подходов'])} всего</span></div><div><b>${days}</b><span>${plural(days, ['день', 'дня', 'дней'])} с тренировкой</span></div><div><b>${S.friends.length}</b><span>${plural(S.friends.length, ['друг', 'друга', 'друзей'])}</span></div></div></section>
   <div class="wrap">
+    ${myLegends()}
+    <h2>Уведомления</h2><div class="card">${store.get('vyzov-push-' + S.me.id, false) && typeof Notification !== 'undefined' && Notification.permission === 'granted'
+      ? '<p>🔔 Включены: вы узнаете, когда вас зовут на вызов и когда он начался.</p>'
+      : `<p>Узнавайте сразу, когда друг бросает вызов.${/iphone|ipad/i.test(navigator.userAgent) ? ' На iPhone это работает, если «Вызов» открыт с экрана «Домой» (iOS 16.4 и новее).' : ''}</p><button class="btn pri wide" data-act="push">🔔 Включить уведомления</button>`}</div>
+    <h2>Честная игра</h2><div class="card">
+      <p><b>Сервер проверяет числа.</b> Слишком большие подходы не принимаются, а подход намного больше вашего рекорда помечается ⏳ и ждёт подтверждения друга.</p>
+      <p><b>Друзья могут усомниться.</b> Под записью друга есть 👍 и 🤨. Подход с сомнением не идёт в лигу и вызовы, пока подтверждений не станет больше.</p>
+      <p><b>В быстром вызове есть предел скорости:</b> не больше 1,5 повтора в секунду, и только пока идёт таймер. С камерой результат отмечается 📷.</p>
+      <p><b>Очки считаются от своего рекорда,</b> поэтому вписывать огромные числа бесполезно: новый рекорд даёт максимум 15 очков.</p></div>
     <h2>Имя</h2><form id="nameForm" class="step"><input class="inp" name="name" maxlength="40" value="${esc(S.me.name)}" style="font:inherit;text-align:left"><button class="btn dark" style="width:auto;padding:0 18px;font-size:16px">Сохранить</button></form>
     ${isDemo() ? `<div class="note"><b>Это демо-версия</b>Друзья здесь выдуманные, а записи хранятся только на этом телефоне. Чтобы соревноваться с настоящими друзьями, к приложению подключают общую базу. Это делается один раз, инструкция лежит в файле README.</div>
       <button class="btn wide" style="margin-top:16px" data-act="resetDemo">Начать демо заново</button>`
@@ -677,13 +887,17 @@ function sheetNewCh() {
     <div class="grp">Упражнение</div>${exPicker(N.ex, 'ncEx', okEx)}
     <div class="grp">${quick ? 'Сколько минут' : 'Сколько длится'}</div><div class="chips">${(quick ? [[3, '3 мин'], [5, '5 мин'], [10, '10 мин'], [15, '15 мин']] : [[1, '1 день'], [3, '3 дня'], [7, 'Неделя'], [30, 'Месяц']]).map(([k, t]) => `<button class="chip" data-act="ncDur" data-n="${k}" aria-pressed="${(quick ? N.minutes : N.days) === k}">${t}</button>`).join('')}</div>
     <div class="grp">Кого зовём</div>
-    ${S.friends.length ? `<div class="chips">${S.friends.map(f => `<button class="chip" data-act="ncFriend" data-id="${esc(f.id)}" aria-pressed="${N.friends.includes(f.id)}">${esc(f.name)}</button>`).join('')}</div>`
-      : `<p class="mute">Сначала добавьте друга во вкладке «Друзья».</p>`}
+    ${!S.friends.length ? `<p class="mute">Сначала добавьте друга во вкладке «Друзья».</p>`
+      : `<div class="seg" role="group" style="margin-bottom:10px"><button data-act="ncTeams" data-id="0" aria-pressed="${!N.teams}">Каждый за себя</button><button data-act="ncTeams" data-id="1" aria-pressed="${N.teams}" ${S.friends.length < 2 ? 'disabled' : ''}>Команда на команду</button></div>
+      ${N.teams ? `<p class="hint" style="margin-top:0">Очки команды складываются. Нужен хотя бы один соперник.</p>
+        <div class="grp" style="margin-top:6px">Ваша команда</div><div class="chips">${S.friends.map(f => `<button class="chip" data-act="ncTeam" data-id="${esc(f.id)}" data-n="1" aria-pressed="${N.t[f.id] === 1}">${esc(f.name)}</button>`).join('')}</div>
+        <div class="grp">Соперники</div><div class="chips">${S.friends.map(f => `<button class="chip" data-act="ncTeam" data-id="${esc(f.id)}" data-n="2" aria-pressed="${N.t[f.id] === 2}">${esc(f.name)}</button>`).join('')}</div>`
+      : `<div class="chips">${S.friends.map(f => `<button class="chip" data-act="ncFriend" data-id="${esc(f.id)}" aria-pressed="${N.friends.includes(f.id)}">${esc(f.name)}</button>`).join('')}</div>`}`}
     ${ex ? `<p class="hint" style="margin-top:14px">${quick ? `Побеждает тот, кто сделает больше повторов в упражнении «${esc(ex.name)}».` : RULES[ex.type]}</p>` : ''}
-    <button class="btn pri wide" style="margin-top:18px" data-act="ncGo" ${ex && N.friends.length ? '' : 'disabled'}>Бросить вызов</button>`);
+    <button class="btn pri wide" style="margin-top:18px" data-act="ncGo" ${ex && (N.teams ? Object.values(N.t).includes(2) : N.friends.length) ? '' : 'disabled'}>Бросить вызов</button>`);
 }
 function startNewCh(kind, friend, ex) {
-  S.nc = { kind, ex: ex || (kind === 'quick' ? 'pushups' : 'pullups'), minutes: 10, days: 7, friends: friend ? [friend] : S.friends.length === 1 ? [S.friends[0].id] : [] };
+  S.nc = { kind, ex: ex || (kind === 'quick' ? 'pushups' : 'pullups'), minutes: 10, days: 7, friends: friend ? [friend] : S.friends.length === 1 ? [S.friends[0].id] : [], teams: false, t: {} };
   sheetNewCh();
 }
 async function createCh() {
@@ -692,7 +906,9 @@ async function createCh() {
   if (N.kind === 'quick') c.minutes = N.minutes;
   else { const t = now(); c.starts_at = new Date(t).toISOString(); c.ends_at = new Date(t + N.days * 864e5).toISOString(); }
   try {
-    const row = await S.api.createChallenge(c, N.friends);
+    const ids = N.teams ? Object.entries(N.t).map(([id, team]) => ({ id, team })) : N.friends;
+    const row = await S.api.createChallenge(c, ids);
+    S.api.notify('invite', row.id);
     closeSheet(); await loadChallenges(); go('ch', row.id);
     toast(N.kind === 'quick' ? 'Вызов отправлен. Ждём друга!' : 'Вызов брошен!');
   } catch (e) { toast('Не получилось: ' + errText(e)); }
@@ -715,9 +931,10 @@ async function share(url, text) {
 }
 async function copy(t) { try { await navigator.clipboard.writeText(t); toast('Скопировано'); } catch { toast('Не получилось скопировать, выделите ссылку вручную'); } }
 const pushTimers = {};
-function bumpLive(cid, n) {
+function bumpLive(cid, n, fromCam) {
   const c = S.challenges.find(x => x.id === cid); if (!c || phase(c) !== 'live') return;
   const m = myMember(c);
+  if (m?.verified && !fromCam) return;
   const L = S.live[cid] ||= { score: +m?.score || 0 };
   L.score = Math.max(0, L.score + n);
   const el = document.querySelector(`[data-my="${cid}"]`); if (el) el.textContent = L.score;
@@ -744,7 +961,7 @@ const ACTIONS = {
   delEntry: async d => { try { await S.api.deleteEntry(d.id); S.entries = S.entries.filter(e => e.id !== d.id); syncPeriodScores(); if (S.log) sheetLog(); else closeSheet(); render(); } catch (e) { toast('Не удалилось: ' + errText(e)); } },
   day: d => {
     const list = S.entries.filter(e => dayKey(e.at) === d.k && e.ex === d.ex).reverse();
-    openSheet(`${head(esc(list[0]?.ex_name || ''))}<p class="mute" style="margin-top:-6px">${dayLabel(d.k)}</p><div class="sets">${list.map(s => `<span class="set ${s.pr ? 'pr' : ''}">${esc(fmtSet(s))}${s.pr ? ' 🏆' : ''}<button data-act="delEntry" data-id="${esc(s.id)}" aria-label="Удалить">✕</button></span>`).join('')}</div>
+    openSheet(`${head(esc(list[0]?.ex_name || ''))}<p class="mute" style="margin-top:-6px">${dayLabel(d.k)}</p>${list.some(s => !entryOk(s, S.votes)) ? '<p class="hint">⏳ на проверке: сильно больше рекорда, ждёт подтверждения друга. ❓ друг сомневается. Такие подходы пока не идут в лигу и вызовы.</p>' : ''}<div class="sets">${list.map(s => `<span class="set ${s.pr ? 'pr' : ''}">${esc(fmtSet(s))}${s.pr ? ' 🏆' : ''}${entryMark(s)}<button data-act="delEntry" data-id="${esc(s.id)}" aria-label="Удалить">✕</button></span>`).join('')}</div>
       <div class="two" style="margin-top:18px"><button class="btn pri" data-act="log" data-ex="${esc(d.ex)}">＋ Ещё подход</button><button class="btn" data-act="close">Закрыть</button></div>`);
   },
   customEx: d => sheetCustom(d.then),
@@ -759,13 +976,26 @@ const ACTIONS = {
   ncKind: d => { S.nc.kind = d.id; sheetNewCh(); },
   ncEx: d => { S.nc.ex = d.ex; sheetNewCh(); },
   ncDur: d => { if (S.nc.kind === 'quick') S.nc.minutes = +d.n; else S.nc.days = +d.n; sheetNewCh(); },
+  ncTeams: d => { S.nc.teams = d.id === '1'; sheetNewCh(); },
+  ncTeam: d => { const t = S.nc.t; if (t[d.id] === +d.n) delete t[d.id]; else t[d.id] = +d.n; sheetNewCh(); },
   ncFriend: d => { const f = S.nc.friends; const i = f.indexOf(d.id); i < 0 ? f.push(d.id) : f.splice(i, 1); sheetNewCh(); },
   ncGo: () => createCh(),
   open: d => go('ch', d.id),
   accept: async d => { try { await S.api.respond(d.id, 'joined'); await loadChallenges(); render(); toast('Вызов принят!'); } catch (e) { toast(errText(e)); } },
   decline: async d => { try { await S.api.respond(d.id, 'declined'); await loadChallenges(); go('challenges'); } catch (e) { toast(errText(e)); } },
-  start: async d => { try { await S.api.start(d.id); await loadChallenges(); render(); tickTimers(); } catch (e) { toast('Не стартовало: ' + errText(e)); } },
+  start: async d => { try { await S.api.start(d.id); S.api.notify('start', d.id); await loadChallenges(); render(); tickTimers(); } catch (e) { toast('Не стартовало: ' + errText(e)); } },
+  cam: d => startCam(d.id),
+  camOff: () => stopCam(),
+  push: () => enablePush(),
   plus: d => bumpLive(d.id, +d.n),
+  vote: async d => {
+    const cur = votesFor(d.id).find(v => v.user_id === S.me.id)?.vote || 0, v = cur === +d.v ? 0 : +d.v;
+    try {
+      await S.api.vote(d.id, v);
+      S.votes = S.votes.filter(x => !(x.entry_id === d.id && x.user_id === S.me.id)); if (v) S.votes.push({ entry_id: d.id, user_id: S.me.id, vote: v });
+      toast(v > 0 ? 'Подтверждено' : v < 0 ? 'Отмечено: сомневаюсь' : 'Голос убран'); render(); loadSocial().then(render);
+    } catch (e) { toast('Не получилось: ' + errText(e)); }
+  },
   shareCh: d => share(`${location.origin}${location.pathname}?ch=${encodeURIComponent(d.id)}`, 'Принимай вызов!'),
   rematch: d => { const c = S.challenges.find(x => x.id === d.id); startNewCh('quick', null, c.ex); S.nc.minutes = c.minutes; S.nc.friends = c.challenge_members.map(m => m.user_id).filter(id => id !== S.me.id && S.friends.some(f => f.id === id)); sheetNewCh(); },
   cancelCh: async d => { if (!(await ask('Отменить этот вызов?', 'Отменить', true))) return; try { await S.api.cancel(d.id); await loadChallenges(); go('challenges'); } catch (e) { toast(errText(e)); } },
@@ -858,10 +1088,10 @@ async function poll() {
   if (Date.now() - lastPoll < gap) return;
   poll.busy = true; lastPoll = Date.now();
   try {
-    const before = JSON.stringify(S.challenges.map(c => [c.id, c.starts_at, c.cancelled, c.challenge_members.map(m => [m.user_id, m.status, +m.score])]));
+    const before = JSON.stringify([S.scores, S.challenges.map(c => [c.id, c.starts_at, c.cancelled, c.challenge_members.map(m => [m.user_id, m.status, +m.score, m.verified])])]);
     await loadChallenges();
     if (S.route[0] === 'friends') await loadFeed();
-    const after = JSON.stringify(S.challenges.map(c => [c.id, c.starts_at, c.cancelled, c.challenge_members.map(m => [m.user_id, m.status, +m.score])]));
+    const after = JSON.stringify([S.scores, S.challenges.map(c => [c.id, c.starts_at, c.cancelled, c.challenge_members.map(m => [m.user_id, m.status, +m.score, m.verified])])]);
     // Во время быстрого вызова обновляется только таблица, чтобы не терялись нажатия на +1.
     const b = $('#board'), c = onQuick && S.challenges.find(x => x.id === S.route[1]);
     if (c && b && phase(c) === 'live' && lastPhase[c.id] === 'live' && myMember(c)?.status === 'joined') { b.innerHTML = board(c); renderNav(); }
@@ -880,7 +1110,7 @@ function tickTimers() {
   if (lastPhase[c.id] && lastPhase[c.id] !== ph) {
     lastPhase[c.id] = ph;
     if (ph === 'live' && navigator.vibrate) navigator.vibrate([80, 60, 80]);
-    if (ph === 'done') { if (S.live[c.id]) pushScore(c.id); lastPoll = 0; setTimeout(async () => { await loadChallenges(); render(); }, 1500); }
+    if (ph === 'done') { stopCam(); if (S.live[c.id]) pushScore(c.id); lastPoll = 0; setTimeout(async () => { await loadChallenges(); render(); }, 1500); }
     render(); return;
   }
   lastPhase[c.id] = ph;

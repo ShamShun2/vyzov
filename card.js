@@ -42,17 +42,17 @@ export async function drawCard(data) {
   }
   // Таблица.
   const rows = (data.rows || []).slice(0, 4);
-  let y = 1140;
+  let y = 1100;
   for (const r of rows) {
-    round(x, 80, y, W - 160, 120, 30); x.fillStyle = r.me ? 'rgba(255,106,26,.28)' : 'rgba(255,255,255,.08)'; x.fill();
-    x.fillStyle = r.place === 1 ? ORANGE : MUTE; x.font = `800 52px ${UNB}`; x.textBaseline = 'middle'; x.fillText(String(r.place ?? ''), 120, y + 62);
-    x.fillStyle = WHITE; fit(x, r.name, 520, 50, 800, MAN); x.fillText(r.name, 210, y + 62);
-    x.textAlign = 'right'; fit(x, r.value, 300, 48, 800, UNB); x.fillText(r.value, W - 120, y + 62); x.textAlign = 'left';
-    x.textBaseline = 'alphabetic'; y += 140;
+    round(x, 80, y, W - 160, 112, 30); x.fillStyle = r.me ? 'rgba(255,106,26,.28)' : 'rgba(255,255,255,.08)'; x.fill();
+    x.fillStyle = r.place === 1 ? ORANGE : MUTE; x.font = `800 52px ${UNB}`; x.textBaseline = 'middle'; x.fillText(String(r.place ?? ''), 120, y + 58);
+    x.fillStyle = WHITE; fit(x, r.name, 520, 50, 800, MAN); x.fillText(r.name, 210, y + 58);
+    x.textAlign = 'right'; fit(x, r.value, 300, 48, 800, UNB); x.fillText(r.value, W - 120, y + 58); x.textAlign = 'left';
+    x.textBaseline = 'alphabetic'; y += 128;
   }
   // Низ: приглашение.
-  x.fillStyle = WHITE; fit(x, data.footer || '', W - 160, 52, 800, MAN); x.fillText(data.footer || '', 80, H - 190);
-  x.fillStyle = MUTE; fit(x, data.link || '', W - 160, 40, 700, MAN); x.fillText(data.link || '', 80, H - 120);
+  x.fillStyle = WHITE; fit(x, data.footer || '', W - 160, 52, 800, MAN); x.fillText(data.footer || '', 80, H - 170);
+  x.fillStyle = MUTE; fit(x, data.link || '', W - 160, 40, 700, MAN); x.fillText(data.link || '', 80, H - 105);
   return c;
 }
 

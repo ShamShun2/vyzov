@@ -795,8 +795,8 @@ function bigParts(type, v, reps) {
 }
 async function shareData(data) {
   try {
-    const mod = await import('./card.js?v=7');
-    const how = await mod.shareCard({ ...data, footer: `Брось мне вызов: @${S.me.nick}`, link: inviteLink().replace(/^https?:\/\//, '') }, 'Давай соревноваться в «Вызове»! Добавь меня:', inviteLink());
+    const mod = await import('./card.js?v=8');
+    const how = await mod.shareCard({ ...data, footer: `Брось мне вызов: @${S.me.nick}`, link: (location.host + location.pathname).replace(/\/$/, '') }, 'Давай соревноваться в «Вызове»! Добавь меня:', inviteLink());
     if (how === 'downloaded') toast('Картинка сохранена, её можно отправить из галереи');
   } catch (e) { toast('Не получилось сделать картинку: ' + errText(e)); }
 }

@@ -177,3 +177,10 @@ create policy "members update" on public.challenge_members for update to authent
   using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy "members delete" on public.challenge_members for delete to authenticated
   using (user_id = auth.uid() or public.is_creator(challenge_id));
+
+-- Права для входа через приложение. В новых проектах Supabase их нет по умолчанию,
+-- а доступ к строкам всё равно ограничивают правила выше.
+grant select, insert, update, delete on public.profiles, public.entries, public.friends, public.challenges, public.challenge_members to authenticated;
+revoke truncate on public.profiles, public.entries, public.friends, public.challenges, public.challenge_members from anon, authenticated;
+grant execute on function public.is_friend(uuid), public.is_member(uuid), public.is_creator(uuid), public.start_challenge(uuid), public.server_now(), public.nick_free(text) to authenticated;
+grant execute on function public.nick_free(text), public.server_now() to anon;

@@ -1,6 +1,6 @@
 // Офлайн-режим для самой страницы: сначала сеть, без сети — сохранённая копия.
 // Запросы к базе и к другим сайтам не кэшируются.
-const CACHE = 'vyzov-v2';
+const CACHE = 'vyzov-v3';
 const FILES = ['./', './index.html', './style.css', './app.js', './config.js', './manifest.webmanifest', './icon-180.png', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Вызов: образцы карточек</title>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;700;800&family=Unbounded:wght@700;800&display=swap" rel="stylesheet">
+<style>body{margin:0;background:#222;display:flex;gap:16px;flex-wrap:wrap;padding:16px;font-family:Manrope,sans-serif;color:#fff}img{width:270px;border-radius:12px}</style>
+</head><body><p style="width:100%">Образцы карточек «Вызова» с выдуманными данными, для проверки внешнего вида.</p>
+<script type="module">
+import { drawCard } from './card.js?v=7';
+const foot = { footer: 'Брось мне вызов: @shams', link: 'shamshun2.github.io/vyzov/?add=…' };
+const samples = [
+  { kicker: 'Вы победили', title: '⚡ Отжимания · 10 мин', big: '58', unit: 'повторов: отжимания', badge: '🏆 Победа',
+    rows: [{ place: 1, name: 'Я', value: '58 раз', me: true }, { place: 2, name: 'Гафар', value: '51 раз' }, { place: 3, name: 'Тимур', value: '40 раз' }] },
+  { kicker: 'Новый рекорд сегодня', title: 'Жим лёжа', big: '80 кг', unit: '× 6 повторов', badge: '🔥 12 дней подряд', rows: [] },
+  { kicker: 'Лига недели', title: '1 место из 4', big: '412', unit: 'очков', badge: '🔥 5 дней подряд',
+    rows: [{ place: 1, name: 'Я', value: '412', me: true }, { place: 2, name: 'Гафар', value: '398' }, { place: 3, name: 'Дана', value: '250' }, { place: 4, name: 'Тимур', value: '120' }] }
+];
+for (const s of samples) { const c = await drawCard({ ...s, ...foot }); const img = new Image(); img.src = c.toDataURL('image/png'); img.alt = s.title; document.body.append(img); }
+</script></body></html>

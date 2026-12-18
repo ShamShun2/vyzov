@@ -604,7 +604,8 @@ function leagueBlock() {
   const end = new Date(weekStartLocal() + 7 * 864e5 - 1);
   return `<h2>Лига недели<small>до ${end.getDate()} ${MONTHS[end.getMonth()]}</small></h2>
     <div class="list">${rows.map((r, i) => { const p = P(r.user_id), me = r.user_id === S.me.id, st = streakInfo(daysOf(r.user_id)); return `<div class="row ${me ? 'me' : ''}"><span class="place ${i === 0 && r.points > 0 ? 'p1' : ''}">${i + 1}</span>${av(p, 'sm')}<span class="t"><b>${esc(me ? 'Вы' : p.name)}${i === 0 && r.points > 0 ? ' 🥇' : ''}</b><span>${st.streak ? `🔥${st.streak} · ` : ''}${r.sets} ${plural(r.sets, ['подход', 'подхода', 'подходов'])}</span></span><span class="meta big">${r.points}</span></div>`; }).join('')}</div>
-    <p class="hint">Очки честные для разной силы: подход на уровне своего рекорда даёт 10 очков, новый рекорд до 15, в день не больше 100. Таблица обнуляется в понедельник.</p>`;
+    <p class="hint">Очки честные для разной силы: подход на уровне своего рекорда даёт 10 очков, новый рекорд до 15, в день не больше 100. Таблица обнуляется в понедельник.</p>
+    <button class="btn dark wide" data-act="shareLeague">📤 Поделиться местом в лиге</button>`;
 }
 function legendBlock() {
   const L = legends(); if (!L.length) return '';
@@ -726,12 +727,13 @@ function viewChallenge(id) {
         ${ph === 'countdown' ? camOffer(c) : ''}`}` : respond}`;
     } else if (ph === 'done') {
       body = `<div class="note ${/вы победили|ваша команда победила/.test(chStatus(c)) ? 'ok' : ''}" style="text-align:center"><b style="font:700 22px Unbounded,sans-serif">${esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1))}</b>${m?.status === 'joined' && (+m.score > 0 || S.live[c.id]?.score > 0) ? 'Ваш результат уже в дневнике.' : ''}</div>
-        <button class="btn pri wide" style="margin-top:14px" data-act="rematch" data-id="${c.id}">⚡ Реванш</button>`;
+        <div class="two" style="margin-top:14px"><button class="btn pri" data-act="rematch" data-id="${c.id}">⚡ Реванш</button><button class="btn dark" data-act="shareRes" data-id="${c.id}">📤 Поделиться</button></div>`;
     } else body = '<p class="emptyrow">Вызов отменён.</p>';
   } else {
     const prog = Math.min(1, (now() - ts(c.starts_at)) / (ts(c.ends_at) - ts(c.starts_at)));
     body = `<div class="card" style="margin-top:16px"><p><b>${ph === 'live' ? left(ts(c.ends_at) - now()) : ph === 'done' ? esc(chStatus(c)[0].toUpperCase() + chStatus(c).slice(1)) : 'Вызов отменён'}</b></p>${ph === 'live' ? `<div class="progress"><i style="width:${(prog * 100).toFixed(1)}%"></i></div>` : ''}<p class="hint" style="margin-top:10px">${RULES[c.type]} Засчитываются подходы «${esc(c.ex_name)}» из дневника с начала вызова, кроме тех, что ждут проверки или под сомнением.</p></div>
-      ${respond}${ph === 'live' && m?.status === 'joined' ? `<button class="btn pri wide" style="margin-top:16px" data-act="log" data-ex="${esc(c.ex)}">＋ Записать подход</button>` : ''}`;
+      ${respond}${ph === 'live' && m?.status === 'joined' ? `<button class="btn pri wide" style="margin-top:16px" data-act="log" data-ex="${esc(c.ex)}">＋ Записать подход</button>` : ''}
+      ${m?.status === 'joined' && ph !== 'cancelled' ? `<button class="btn dark wide" style="margin-top:10px" data-act="shareRes" data-id="${c.id}">📤 Поделиться ${ph === 'done' ? 'результатом' : 'таблицей'}</button>` : ''}`;
   }
   const canCancel = mine && ['waiting', 'live'].includes(ph) && !(c.kind === 'quick' && ph === 'live');
   return `<section class="band"><button class="back" data-act="tab" data-id="challenges">‹ Вызовы</button><h1 class="sm" style="margin-top:10px">${c.kind === 'quick' ? '⚡' : '📅'} ${esc(chTitle(c))}</h1><div class="kick">${mine ? 'Ваш вызов' : `Вызов от ${esc(P(c.creator).name)}`}</div></section>
@@ -756,7 +758,7 @@ async function startCam(cid) {
   const st = box.querySelector('p');
   try {
     const m = myMember(c); if (m && !m.verified && !(+m.score)) { await S.api.setVerified(cid); m.verified = true; }
-    const mod = await import('./camera.js?v=6');
+    const mod = await import('./camera.js?v=7');
     const h = await mod.startCounter(box.querySelector('video'), c.ex, () => { if (phase(c) === 'live') bumpLive(cid, 1, true); }, t => { st.textContent = t; });
     if (S.cam?.box === box) S.cam.stop = h.stop; else h.stop();
   } catch (e) {
@@ -782,6 +784,43 @@ async function enablePush() {
 function myLegends() {
   const mine = legends().filter(l => l.user_id === S.me.id);
   return mine.length ? `<h2>Ваши титулы</h2><div class="recs">${mine.map(l => `<div class="rec"><span>👑 Легенда</span><b>${esc(l.name)}</b><span>${l.days} ${plural(l.days, ['день', 'дня', 'дней'])} за 90 дней</span></div>`).join('')}</div>` : '';
+}
+// Карточка для сторис и мессенджеров.
+const cap = t => t ? t[0].toUpperCase() + t.slice(1) : '';
+function bigParts(type, v, reps) {
+  if (type === 'weight') return [num(v) + ' кг', reps ? `× ${reps} ${plural(reps, ['повтор', 'повтора', 'повторов'])}` : 'лучший вес'];
+  if (type === 'time') return [mmss(v), 'время'];
+  if (type === 'distance') return [num(v), 'км'];
+  return [num(v), plural(v, ['повтор', 'повтора', 'повторов'])];
+}
+async function shareData(data) {
+  try {
+    const mod = await import('./card.js?v=7');
+    const how = await mod.shareCard({ ...data, footer: `Брось мне вызов: @${S.me.nick}`, link: inviteLink().replace(/^https?:\/\//, '') }, 'Давай соревноваться в «Вызове»! Добавь меня:', inviteLink());
+    if (how === 'downloaded') toast('Картинка сохранена, её можно отправить из галереи');
+  } catch (e) { toast('Не получилось сделать картинку: ' + errText(e)); }
+}
+function shareChallenge(c) {
+  const r = ranking(c).filter(m => m.status === 'joined'), i = r.findIndex(m => m.user_id === S.me.id), my = r[i];
+  const [big, unit] = bigParts(c.type, my ? my.score : 0);
+  const st = chStatus(c);
+  const badge = /вы победили|ваша команда победила/.test(st) ? '🏆 Победа' : phase(c) === 'done' ? `${i + 1} место из ${r.length}` : `Сейчас ${i + 1} место из ${r.length}`;
+  let place = 0, prev = null;
+  shareData({ kicker: cap(st.replace(' 🏆', '')), title: `${c.kind === 'quick' ? '⚡' : '📅'} ${chTitle(c)}`, big, unit: `${unit}: ${c.ex_name.toLowerCase()}`, badge,
+    rows: r.slice(0, 4).map((m, k) => { if (m.score !== prev) { place = k + 1; prev = m.score; } return { place, name: m.user_id === S.me.id ? 'Я' : P(m.user_id).name, value: fmtScore(c.type, m.score), me: m.user_id === S.me.id }; }) });
+}
+function shareRecord(exId) {
+  const b = bests(S.entries)[exId]; if (!b) return;
+  const [big, unit] = b.type === 'weight' ? bigParts('weight', +b.kg, b.reps) : b.type === 'distance' ? bigParts('distance', +b.km) : b.type === 'time' ? bigParts('time', b.sec) : bigParts('reps', b.reps);
+  const st = streakInfo(new Set(S.entries.filter(e => entryOk(e, S.votes)).map(e => dayKey(e.at))));
+  shareData({ kicker: dayKey(b.at) === dayKey(now()) ? 'Новый рекорд сегодня' : 'Мой рекорд', title: b.ex_name, big, unit, badge: st.streak > 1 ? `🔥 ${st.streak} ${plural(st.streak, ['день', 'дня', 'дней'])} подряд` : '', rows: [] });
+}
+function shareLeague() {
+  const rows = [...S.league].sort((a, b) => b.points - a.points), i = rows.findIndex(r => r.user_id === S.me.id), my = rows[i];
+  const st = streakInfo(daysOf(S.me.id));
+  shareData({ kicker: 'Лига недели', title: `${i + 1} место из ${rows.length}`, big: String(my ? my.points : 0), unit: plural(my ? my.points : 0, ['очко', 'очка', 'очков']),
+    badge: st.streak > 1 ? `🔥 ${st.streak} ${plural(st.streak, ['день', 'дня', 'дней'])} подряд` : '',
+    rows: rows.slice(0, 4).map((r, k) => ({ place: k + 1, name: r.user_id === S.me.id ? 'Я' : P(r.user_id).name, value: String(r.points), me: r.user_id === S.me.id })) });
 }
 function viewMe() {
   const total = S.entries.length, days = new Set(S.entries.map(e => dayKey(e.at))).size;
@@ -842,7 +881,8 @@ function sheetLog() {
     <p class="mute" style="margin-top:-6px">${best ? `Рекорд: <b>${esc(fmtSet(best))}</b>` : 'Первый раз, рекорд будет ваш'}${lastSets.length ? `<br>В прошлый раз: ${lastSets.map(s => esc(fmtSet(s))).join(', ')}` : ''}</p>
     <form id="logForm">${fields}<button class="btn pri wide">Записать подход</button></form>
     ${today.length ? `<div class="grp">Сегодня</div><div class="sets">${today.map(s => `<span class="set ${s.pr ? 'pr' : ''}">${esc(fmtSet(s))}${s.pr ? ' 🏆' : ''}<button data-act="delEntry" data-id="${esc(s.id)}" aria-label="Удалить">✕</button></span>`).join('')}</div>` : ''}
-    <div class="two" style="margin-top:18px"><button class="btn" data-act="logOther">Другое упражнение</button><button class="btn dark" data-act="close">Готово</button></div>`);
+    ${best ? `<button class="btn wide" style="margin-top:14px" data-act="shareRec" data-ex="${esc(ex.id)}">📤 Поделиться рекордом</button>` : ''}
+    <div class="two" style="margin-top:10px"><button class="btn" data-act="logOther">Другое упражнение</button><button class="btn dark" data-act="close">Готово</button></div>`);
 }
 function startLog(exId) {
   const ex = exId && exById(exId);
@@ -997,6 +1037,9 @@ const ACTIONS = {
     } catch (e) { toast('Не получилось: ' + errText(e)); }
   },
   shareCh: d => share(`${location.origin}${location.pathname}?ch=${encodeURIComponent(d.id)}`, 'Принимай вызов!'),
+  shareRes: d => { const c = S.challenges.find(x => x.id === d.id); if (c) shareChallenge(c); },
+  shareRec: d => shareRecord(d.ex),
+  shareLeague: () => shareLeague(),
   rematch: d => { const c = S.challenges.find(x => x.id === d.id); startNewCh('quick', null, c.ex); S.nc.minutes = c.minutes; S.nc.friends = c.challenge_members.map(m => m.user_id).filter(id => id !== S.me.id && S.friends.some(f => f.id === id)); sheetNewCh(); },
   cancelCh: async d => { if (!(await ask('Отменить этот вызов?', 'Отменить', true))) return; try { await S.api.cancel(d.id); await loadChallenges(); go('challenges'); } catch (e) { toast(errText(e)); } },
   resetDemo: async () => { if (!(await ask('Стереть демо-записи и начать заново?', 'Стереть', true))) return; S.api.reset(); await boot(); },
